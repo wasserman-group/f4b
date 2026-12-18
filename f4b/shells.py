@@ -1,9 +1,18 @@
 """Orbital shells of isolated fragments: Hund-rule spins and automatic configuration states.
 
-For a fragment with ``N`` electrons a spin-restricted *fractional-occupation* Kohn-Sham calculation of the isolated
-fragment (no ghost atoms, ``N/2`` electrons per spin shared equally inside each group of degenerate orbitals) gives a
-symmetric reference: the degenerate orbitals of atoms, linear molecules and symmetric molecules (benzene, ...) are exactly
-degenerate and can be grouped by their energies.  From the groups:
+Decision tiers (cheapest first):
+
+1. **Geometry** (:mod:`f4b.symdet`, tolerance ``sym_tol`` in bohr): if the point group of the fragment has only one-dimensional
+   irreps (C1, Cs, C2v, D2h, ...), no orbitals are degenerate by symmetry: the ground state is the lowest spin and there is no
+   configuration ensemble, with no calculation at all (:class:`NonDegenerate`).  Atoms, linear molecules and point groups with
+   degenerate irreps (C3v, D6h, Td, ...) continue with 2.  A geometry that is only *nearly* more symmetric is inconclusive.
+2. **Energy** (:class:`Reference`): a spin-restricted *fractional-occupation* Kohn-Sham calculation of the isolated fragment
+   (``N/2`` electrons per spin, shared equally inside groups of orbitals closer than ``deg_tol``) on the symmetrized geometry,
+   so that degenerate orbitals are degenerate to ~1e-7 Eh.  The groups of orbitals are the degenerate shells.
+3. **Cross-check**: the groups are tested against the symmetry operations (a cluster that is not one irrep, such as the
+   sigma_g/sigma_u pair of a stretched dimer, is split) and warnings are issued when the energy criterion is not decisive.
+
+From the groups:
 
 * **Hund's rule** gives the spin: the orbitals are filled in order of energy; in the first group that is not full (``d``
   degenerate orbitals, ``k`` electrons) the electrons go parallel first, ``N_alpha - N_beta = min(k, 2d - k)``.
@@ -18,6 +27,8 @@ import itertools
 
 import numpy as np
 from pyscf import dft, gto
+
+from . import symdet
 
 DEG_TOL = 5e-5                 # Eh: orbital energies closer than this are one degenerate group
 PROBE = (1.0, 1.7, 2.9)        # weights of the quadratic form that orients the orbitals of a group
@@ -65,15 +76,19 @@ def _groups(e, tol):
 class Reference:
     """Symmetric fractional-occupation reference of the isolated fragment ``frag`` with ``N`` electrons."""
 
-    def __init__(self, mol, frag, N, basis, mole_kwargs=None, xc="lda,vwn", grid_level=3, deg_tol=DEG_TOL):
+    def __init__(self, mol, frag, N, basis, mole_kwargs=None, xc="lda,vwn", grid_level=3, deg_tol=DEG_TOL, geometry=None,
+                 sym_tol=2e-3):
         self.N, self.frag, self.deg_tol = int(N), frag, deg_tol
         kw = {k: v for k, v in (mole_kwargs or {}).items() if k not in ("symmetry", "charge", "spin")}
-        atoms = [(mol.atom_symbol(i), tuple(mol.atom_coord(i))) for i in frag.atoms]
+        symbols = [mol.atom_symbol(i) for i in frag.atoms]
+        self.geometry = geometry or symdet.FragmentGeometry([mol.atom_coord(i) for i in frag.atoms], symbols, sym_tol)
+        atoms = [(s, tuple(x)) for s, x in zip(symbols, self.geometry.reference_coords)]
         self.mol = gto.M(atom=atoms, basis=basis, unit="Bohr", charge=int(round(frag.Z - N)), spin=self.N % 2, verbose=0, **kw)
         sl = mol.aoslice_by_atom()
         self.ao = np.concatenate([np.arange(sl[i][2], sl[i][3]) for i in frag.atoms])      # AOs of the fragment in the supermolecule
         self.nao_super = mol.nao
         self.S = self.mol.intor("int1e_ovlp")
+        self.notes = []                  # diagnostics of the classification (also issued as warnings by FragMole)
         mf = _FracUKS(self.mol)
         mf.xc, mf.deg_tol = xc, deg_tol
         mf.grids.level = grid_level
@@ -81,10 +96,96 @@ class Reference:
         mf.max_cycle = 100
         mf.kernel()
         self.converged = bool(mf.converged)
-        self.energy = np.asarray(mf.mo_energy[0])
-        self.C = np.asarray(mf.mo_coeff[0])
+        if not self.converged:
+            self.notes.append("the reference calculation of the isolated fragment did not converge")
+        self.energy = np.asarray(mf.mo_energy[0]).copy()
+        self.C = np.asarray(mf.mo_coeff[0]).copy()
         self.groups = _groups(self.energy, deg_tol)
         self._shell = {}
+        self.split_groups = 0
+        self._refine()
+        self._diagnose()
+
+    # ------------------------------------------------------------------ symmetry cross-check
+    def _refine(self):
+        """Test the energy groups against the symmetry operations: split clusters that are not one irrep."""
+        geo = self.geometry
+        self.notes.extend(geo.notes)
+        if geo.inconclusive:
+            return
+        kind = geo.nominal.kind
+        if kind == "atom":
+            Rs, centre = symdet.random_rotations(), geo.reference_coords.mean(axis=0)
+            angles = (1.0, 1.7)
+        else:
+            Rs, centre = geo.operations()
+            angles = None
+        if Rs is None:
+            self.notes.append("the symmetry operations of the fragment could not be built; the groups come from the energies only")
+            return
+        Us = symdet.ao_transforms(self.mol, Rs, centre)
+        if Us is None:
+            self.notes.append("the AO representation of the symmetry operations could not be built (incomplete shells?); "
+                              "the groups come from the energies only")
+            return
+        if kind == "atom":
+            for g in self.groups:
+                if len(g) > 1 and not symdet.atomic_shell_ok(self.C[:, g], self.S, Us, angles, len(g)):
+                    self.notes.append(f"a group of {len(g)} orbitals at {self.energy[g[0]]:.5f} Eh is not a shell of a spherical atom "
+                                      "(an accidental near-degeneracy?)")
+            return
+        classes = symdet.real_classes(Rs)
+        if classes is None:
+            self.notes.append("the symmetry operations do not form a group within tolerance; the groups come from the energies only")
+            return
+        new_groups = []
+        for g in self.groups:
+            if len(g) == 1:
+                new_groups.append(g)
+                continue
+            blocks, ok = symdet.split_group(self.C[:, g], self.energy[g], self.S, Us, classes)
+            if not ok:
+                self.notes.append(f"a group of {len(g)} orbitals at {self.energy[g[0]]:.5f} Eh is not invariant under the symmetry operations "
+                                  "(symmetry is lower than assumed); it is kept as found from the energies")
+                new_groups.append(g)
+                continue
+            pos = 0
+            if len(blocks) > 1:
+                self.split_groups += 1
+                self.notes.append(f"a cluster of {len(g)} orbitals within {self.deg_tol:g} Eh at {self.energy[g[0]]:.5f} Eh is not one "
+                                  f"irreducible representation (accidental near-degeneracy): split into groups of "
+                                  f"{[b[0].shape[1] for b in blocks]}")
+            for Cb, eb in blocks:
+                idx = list(g[pos:pos + Cb.shape[1]])
+                self.C[:, idx] = Cb
+                self.energy[idx] = eb
+                new_groups.append(idx)
+                pos += Cb.shape[1]
+        self.groups = sorted(new_groups, key=lambda g: float(np.mean(self.energy[g])))
+
+    def _frontier(self):
+        """Index of the first partly filled group (or the last one if everything is filled)."""
+        rem = self.N
+        for gi, g in enumerate(self.groups):
+            k = min(rem, 2 * len(g))
+            rem -= k
+            if k < 2 * len(g) or rem == 0:
+                return gi
+        return len(self.groups) - 1
+
+    def _diagnose(self):
+        """How decisive is the energy criterion at the frontier?  Records spread/gap and warns in the grey zone."""
+        fr = self._frontier()
+        lo, hi = max(0, fr - 1), min(len(self.groups) - 1, fr + 1)
+        self.spread = max([float(np.ptp(self.energy[g])) for g in self.groups if len(g) > 1] + [0.0])
+        self.gap = min([float(self.energy[self.groups[i + 1][0]] - self.energy[self.groups[i][-1]]) for i in range(lo, hi)] + [np.inf])
+        if self.deg_tol <= self.gap < 1e-3:
+            self.notes.append(f"orbitals at the frontier of the {self.N}-electron fragment are almost degenerate but are treated as "
+                              f"non-degenerate (gap {self.gap:.1e} Eh, deg_tol = {self.deg_tol:g}): the ground state may be ambiguous; "
+                              "set fspin or the states by hand if a degenerate description is wanted")
+        elif self.gap < np.inf and self.spread > 0 and self.gap < 100 * self.spread and self.gap >= self.deg_tol:
+            self.notes.append(f"the separation between the groups at the frontier ({self.gap:.1e} Eh) is less than 100 times the spread "
+                              f"inside the groups ({self.spread:.1e} Eh): the degeneracy classification is not decisive")
 
     # ------------------------------------------------------------------ occupations
     def hund(self):
@@ -192,3 +293,24 @@ class Reference:
             if k == 0:
                 break
         return "\n".join(lines)
+
+
+class NonDegenerate:
+    """Fragment whose point group has only one-dimensional irreps: no degenerate shells, no calculation needed."""
+
+    def __init__(self, frag, N, geometry):
+        self.frag, self.N, self.geometry = frag, int(N), geometry
+        self.groups = []
+        self.notes = list(geometry.notes)
+
+    def hund(self):
+        return (self.N + self.N % 2) // 2, (self.N - self.N % 2) // 2
+
+    def states(self, na, nb, fill="holes", max_states=MAX_STATES):
+        return []
+
+    def __repr__(self):
+        na, nb = self.hund()
+        return (f"Fragment {self.frag.index} with {self.N} electrons: {self.geometry.nominal.describe()} -> no orbitals are degenerate by symmetry; "
+                f"lowest spin (N_alpha={na}, N_beta={nb}), no configuration ensemble, no shell calculation done "
+                "(mol.shells(fragment, N, full=True) computes the table)")

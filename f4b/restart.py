@@ -33,6 +33,7 @@ def save_state(mf, path):
         member_dm=np.array(dms).reshape(len(dms), 2, nao, nao),
         frag_dm=np.array([[a, b] for a, b in zip(fr.Da, fr.Db)]),
         omega=mf._omega_get() if mf._cfg_groups else np.zeros(0),
+        charges=np.array(sorted(mf.fmol.numbers.items()), float).reshape(-1, 2),
         e_tot=mf.e_tot, e_f=mf.e_f, Ep=mf.Ep, niter=mf.niter, converged=mf.converged, method=mf.method,
     )
     if not str(path).endswith(".npz"):
@@ -51,6 +52,7 @@ def load_state(path):
             members={str(k): d for k, d in zip(f["member_keys"], f["member_dm"])},
             frag_dm=f["frag_dm"],
             omega=f["omega"],
+            charges={int(k): float(v) for k, v in f["charges"]} if "charges" in f.files else {},
             info={k: f[k].item() for k in ("e_tot", "e_f", "Ep", "niter", "converged", "method") if k in f.files},
         )
     return st

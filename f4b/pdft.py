@@ -13,7 +13,7 @@ import numpy as np
 from pyscf import dft
 from pyscf.dft import numint
 
-from . import fragment, restart as _restart
+from . import analysis, charges as _charges, fragment, restart as _restart
 from .functionals import Coulomb, Functional, GridData
 from .inversion import KSInverter
 from .utils import Timer, log
@@ -59,6 +59,15 @@ class PDFT:
     diis_space = 8
     diis_start = 2
     spin_vp = None              # None -> spin-resolved Vp only if the supermolecule is spin-polarized
+    optimize_charges = None     # None -> True when the charge ensemble is automatic ('charge': 'auto'): electron numbers optimized
+    charge_step = 0.3           # Gamma: dN_alpha = Gamma (chi_alpha - mean chi), chi = electronegativity (Eh), halved on oscillations
+    charge_maxstep = 0.25       # largest change of an electron number per iteration
+    charge_tol = 2e-3           # converged when the electronegativities agree within this (Eh)
+    charge_start = 2            # iteration (counted from 1) after which the electron numbers start to move
+    charge_every = 1            # the electron numbers move every this many iterations (v_p relaxes in between)
+    charge_gate = 'auto'        # ... and only when the residual |dVp| (L1 error for 'reference') is below this value (the electronegativities
+                                # are meaningless while v_p is far from converged); 'auto': 0.5 x the residual of the first iteration, and
+                                # after each move the residual that it had at the move (v_p must recover), relaxed by 5% per held iteration
     verbose = 1
     nref = None
     ref_dm = None
@@ -103,6 +112,7 @@ class PDFT:
             raise ValueError("Vguide must be 'hartree' (default; then vxc = vrest) or 'fermi_amaldi'")
         self.fxc_name = self.fxc if self.fxc is not None else self.xc
         self.xcf = Functional(self.xc, "xc")
+        self.fxcf = self.xcf if self.fxc_name == self.xc else Functional(self.fxc_name, "xc")     # functional of the fragments
         if self.one_electron is None:
             self._1e = mol.nelectron == 1
         else:
@@ -129,11 +139,7 @@ class PDFT:
                 self._setup_reference()
         if self.maxiter is None:
             self.maxiter = 5000 if self.method == "reference" else 100
-        self._cfg_groups = {}
-        for f in self.fmol.frags:
-            for m in f.members:
-                if m.group is not None:
-                    self._cfg_groups.setdefault(m.group, []).append(m)
+        self._refresh_groups()
         if self._cfg_groups and self._use_symm:
             warnings.warn("frag_symm is ignored for configuration ensembles")
             self._use_symm = False
@@ -143,6 +149,14 @@ class PDFT:
             self.sym = FragSymmetry(self.fmol, tol=self.frag_symm_tol)
             if self.sym.nontrivial:
                 self.frags.sym = self.sym
+                if self.fmol.auto_charge:                      # equivalent fragments start (and stay) with equal electron numbers
+                    num = dict(self.fmol.numbers)
+                    for rep in self.sym.reps:
+                        orbit = [k for k in num if self.sym.orbits[k][0] == rep]
+                        for k in orbit:
+                            num[k] = float(np.mean([self.fmol.numbers[j] for j in orbit]))
+                    self.fmol.set_charges(num)
+                    self._refresh_groups()
                 log(self.verbose, 1, f"frag_symm: {len(self.sym.ops)} operations; fragments solved: "
                                      f"{list(self.sym.reps)} of {self.fmol.nfrag}")
             else:
@@ -150,6 +164,13 @@ class PDFT:
                 self.sym = None
         self._built = True
         return self
+
+    def _refresh_groups(self):
+        self._cfg_groups = {}
+        for f in self.fmol.frags:
+            for m in f.members:
+                if m.group is not None:
+                    self._cfg_groups.setdefault(m.group, []).append(m)
 
     def _setup_reference(self):
         if self.nref is None and self.ref_dm is None:
@@ -184,6 +205,14 @@ class PDFT:
             return 0.5 * (Da + Db), 0.5 * (Da + Db)
         return Da * (na / Na if Na > 1e-8 else 0.0), Db * (nb / Nb if Nb > 1e-8 else 0.0)
 
+    @staticmethod
+    def _inv_status(info):
+        """Convergence status of the KS inversion of one P-DFT iteration, for the log line."""
+        reg = "none" if info["inv_reg"] is None else f"{info['inv_reg']:g}"
+        nit = "" if info["inv_nit"] is None else f" nit={info['inv_nit']}"
+        return (f"  inv: {'conv' if info['inv_ok'] else 'NOT CONV'} |g|={info['inv_g']:.1e} reg={reg}{nit} "
+                f"dn={info['inv_dn']:.1e}")
+
     # ------------------------------------------------------------ method residuals
     def _dVp_functional(self, Da, Db):
         _, Vka, Vkb = self.grid.xc(self.tsf, Da, Db)
@@ -206,7 +235,8 @@ class PDFT:
             Vxa = Vxb = -Jt
         else:
             _, Vxa, Vxb = self.grid.xc(self.xcf, ta, tb)
-        info = {"inv_dD": res.dD, "inv_ok": res.success}
+        info = {"inv_dD": res.dD, "inv_ok": res.success, "inv_g": res.grad_norm, "inv_reg": res.reg, "inv_nit": res.nit,
+                "inv_dn": analysis.density_l1(self, res.D[0] + res.D[1], ta + tb)}
         da, db = Vxa - res.vxc[0], Vxb - res.vxc[1]
         if self._spin_vp:
             return np.array([da, db]), info
@@ -304,6 +334,64 @@ class PDFT:
         if f1 > f0:                                   # keep the better of old/new
             self._omega_objective(x0, fr)
 
+    # ------------------------------------------------------------ electron numbers (automatic charge ensemble)
+    def _charge_slopes(self, fr):
+        """Left and right slopes ``dEt/dN`` (= -electronegativity) of every automatic fragment from the member SCF energies."""
+        gl, gr = {}, {}
+        for k in self.fmol.auto_charge:
+            rep = k if self.sym is None else self.sym.orbits[k][0]
+            Eg = _charges.group_energies(self.fmol.frags[k].members, fr.raw[rep])
+            gl[k], gr[k] = _charges.slopes(self.fmol.numbers[k], Eg)
+        if self.sym is not None:                       # equivalent fragments keep equal electron numbers
+            for g in (gl, gr):
+                for rep in self.sym.reps:
+                    orbit = [k for k in g if self.sym.orbits[k][0] == rep]
+                    if orbit:
+                        v = np.mean([g[k] for k in orbit])
+                        for k in orbit:
+                            g[k] = v
+        return gl, gr
+
+    def _snapshot_members(self):
+        return [list(f.members) for f in self.fmol.frags], dict(self.fmol.numbers)
+
+    def _restore_members(self, snap):
+        members, numbers = snap
+        for f, ms in zip(self.fmol.frags, members):
+            f.members = ms
+        self.fmol.numbers = dict(numbers)
+        self._refresh_groups()
+
+    @staticmethod
+    def _fmt_N(numbers):
+        return "[" + ", ".join(f"{numbers[k]:.4f}" for k in sorted(numbers)) + "]"
+
+    def _update_charges(self, fr, it, residual):
+        """One step of the electron numbers from the electronegativities of the current iteration; rebuilds the members."""
+        gl, gr = self._charge_slopes(fr)
+        N = {k: self.fmol.numbers[k] for k in self.fmol.auto_charge}
+        info = {"charge_lam": None}
+        auto_gate = self.charge_gate == "auto"
+        if it == 1:
+            self._gate = self.charge_gate if not auto_gate else (0.5 * residual if residual > 0 else None)
+        scheduled = it > self.charge_start and (it - self.charge_start) % max(int(self.charge_every), 1) == 0
+        hold = not scheduled or (self._gate is not None and residual > self._gate)
+        if scheduled and hold and auto_gate and self._gate is not None:
+            self._gate *= 1.05
+        if hold:
+            d, lam, err, stuck = _charges.kkt_step(N, gl, gr)
+            info.update(charge_err=err, charge_lam=lam, charge_stuck=sorted(stuck), charge_dN=0.0, N=dict(N), charge_gl=gl, charge_gr=gr)
+            return info
+        new, c = self._copt.update(N, gl, gr)
+        info.update(charge_err=c["err"], charge_lam=c["lam"], charge_stuck=c["stuck"], charge_dN=c["dN"], N=dict(N),
+                    charge_gamma=c["gamma"], charge_gl=gl, charge_gr=gr)
+        if c["dN"] > 0:
+            self.fmol.set_charges(new)
+            self._refresh_groups()
+            if auto_gate:
+                self._gate = residual                  # the next move waits until v_p has recovered to this level
+        return info
+
     # ------------------------------------------------------------ restart
     def save(self, path):
         """Store the result (Vp, fragment densities, configuration weights) in ``path`` (``.npz``) to resume later with
@@ -326,6 +414,9 @@ class PDFT:
         if dm0 is not None:
             self.frags._mf.clear()              # new SCF objects start from the given densities
             self.frags.guess_members, self.frags.guess_frags = _restart.fragment_guess(dm0, nfrag, nao)
+        if st is not None and st.get("charges") and self.fmol.auto_charge and set(st["charges"]) == set(self.fmol.auto_charge):
+            self.fmol.set_charges(st["charges"])         # electron numbers of the saved run (automatic charge ensemble)
+            self._refresh_groups()
         if st is not None and self._cfg_groups and len(st["omega"]):
             om = np.asarray(st["omega"], float)
             if om.size != len(self._omega_get()):
@@ -357,8 +448,16 @@ class PDFT:
         Sh_inv = (v_ / np.sqrt(w_)) @ v_.T
         self._diis_hist = []
         self.history = []
+        auto = bool(self.fmol.auto_charge) and (self.optimize_charges is None or bool(self.optimize_charges))
+        if auto and len(self.fmol.auto_charge) < 2:
+            auto = False
+        if auto:
+            self._copt = _charges.ChargeOptimizer(self.mol.nelectron - sum(
+                self.fmol.frags[k].nelec_avg for k in range(self.fmol.nfrag) if k not in self.fmol.auto_charge),
+                gamma=self.charge_step, maxstep=self.charge_maxstep)
         log(self.verbose, 1, f"P-DFT method={self.method} xc={self.xc} fxc={self.fxc_name} nao={nao} "
-                             f"grid={self.grid.ngrid}")
+                             f"grid={self.grid.ngrid}"
+            + (f"  electron numbers optimized, start {self._fmt_N(self.fmol.numbers)}" if auto else ""))
         converged = False
         for it in range(1, self.maxiter + 1):
             with self.timer("fragments"):
@@ -401,12 +500,20 @@ class PDFT:
             else:
                 metric = gnorm
                 done = it > 1 and abs(dEf) < self.dEf_min
+            snap = self._snapshot_members() if auto else None            # members of this iteration (before the electron numbers move)
+            if auto:
+                cinfo = self._update_charges(fr, it, metric)
+                rec.update(cinfo)
+                done = done and cinfo["charge_err"] < self.charge_tol and cinfo["charge_dN"] < 1e-3 and it > self.charge_start
             self.history.append(rec)
             if best is None or metric < best[0]:
-                best = (metric, Vp.copy(), fr, dVp.copy(), rec)
+                best = (metric, Vp.copy(), fr, dVp.copy(), rec, snap)
             log(self.verbose, 1, f"  it {it:4d}  Ef = {Ef:16.10f}  dEf = {dEf:11.3e}  |dVp| = {gnorm:9.3e}"
                 + (f"  L1 = {info['L1']:.3e}" if "L1" in info else "")
-                + (f"  omega = {np.array2string(self._omega_get(), precision=4)}" if self._cfg_groups else ""))
+                + (self._inv_status(info) if "inv_ok" in info else "")
+                + (f"  omega = {np.array2string(self._omega_get(), precision=4)}" if self._cfg_groups else "")
+                + (f"  N = {self._fmt_N(rec['N'])} chi-spread {rec['charge_err']:.1e}"
+                   + (f" cusp {rec['charge_stuck']}" if rec['charge_stuck'] else "") if auto else ""))
             if not done and it > 5 and metric > self.diverge_factor * best[0]:
                 warnings.warn(f"P-DFT iterations are diverging (it {it}); stopping and using the best iterate")
                 break
@@ -423,16 +530,25 @@ class PDFT:
         self.converged = converged
         if not converged:
             warnings.warn(f"P-DFT did not converge in {self.maxiter} iterations; using the best iterate")
-        _, self.Vp, fr, self._dVp, rec = best
+        _, self.Vp, fr, self._dVp, rec, snap = best
+        self._best_rec = rec
+        if snap is not None:
+            self._restore_members(snap)
         if self._cfg_groups:
             self._omega_set(rec["omega"])
             self.omega = {g: np.array([m.omega for m in ms]) for g, ms in self._cfg_groups.items()}
         self.niter = len(self.history)
+        self.charges = dict(self.fmol.numbers) if self.fmol.auto_charge else None
+        self._charges_optimized = auto
         self.frag_result = fr
         self.e_f = fr.Ef
         self.Da, self.Db = fr.Dfa, fr.Dfb
         with self.timer("final energy"):
             self._final_energy()
+        with self.timer("analysis"):
+            analysis.analyze_energies(self)
+        if self.verbose >= 1:
+            self.analyze(timer=False)
         return self.e_tot
 
     def _diis(self, Vnew, dg, Sh_inv):
@@ -595,18 +711,13 @@ class PDFT:
             return {"eps": res.eps[0], "C": res.C[0], "occ": occ_a + occ_b}[what]
         return {"eps": np.array(res.eps), "C": np.array(res.C), "occ": np.array([occ_a, occ_b])}[what]
 
-    def analyze(self):
-        s = self.scf_summary
-        print("---- P-DFT analysis ----")
-        print(f"method {self.method}   xc {self.xc}   fxc {self.fxc_name}   converged {self.converged} "
-              f"({self.niter} iterations)")
-        for k in ("e_tot", "e_f", "Ep", "Ts", "E_ext", "E_H", "E_xc", "E_nn"):
-            print(f"  {k:8s} = {s[k]: .10f}")
-        if "L1" in s:
-            print(f"  L1       = {s['L1']: .6f}")
-        for i, e in enumerate(s["E_frag"]):
-            print(f"  E_fragment {i} = {e: .10f}")
-        print(self.timer)
+    def analyze(self, fragments=False, timer=True):
+        """Print the analysis report: energy components of the whole system, the fragments and their non-additive
+        parts (Ts, E_ext, E_H, E_xc, E_nn; their sum is E_p), Ef_scf and the SCF energies of the ensemble members, and the status of the final inversion.  Returns the report
+        text; the numbers are in ``mf.components`` and ``mf.scf_summary``.  ``fragments=True`` adds the fragment table."""
+        text = analysis.report(self, fragments=fragments, timer=timer)
+        print(text)
+        return text
 
     def __repr__(self):
         return f"<f4b.pdft.{type(self).__name__} method={self.method} xc={self.xc} e_tot={self.e_tot}>"

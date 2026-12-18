@@ -173,6 +173,8 @@ class KSInverter:
         res.v_pbs = np.array(inv.v_pbs)
         res.grad_norm = grad_norm
         res.success = success
+        res.reg = reg                                                      # lambda-regularization used (None: plain Wu-Yang)
+        res.nit = getattr(getattr(inv, "opt_info", None), "nit", None)     # optimizer iterations
         res.dD = float(np.abs(res.D[0] + res.D[1] - Da - Db).sum())
         res.C = (np.array(inv.Ca), np.array(inv.Cb))
         res.T = inv.T

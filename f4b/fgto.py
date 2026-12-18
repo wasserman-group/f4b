@@ -25,11 +25,14 @@ The supermolecule is a regular
 supermolecule, those that do not belong to the fragment being ghost atoms, so that every matrix
 (density, partition potential) lives in the AO basis of the supermolecule.
 """
+import warnings
+
 import numpy as np
 from pyscf import gto
 
-from .ensemble import FragmentSpec, build_members
-from .shells import Reference
+from . import symdet
+from .ensemble import FragmentSpec, build_members, charge_plan
+from .shells import NonDegenerate, Reference
 
 
 def _symbol(sym):
@@ -48,10 +51,11 @@ def _is_ghost(sym):
 
 class FragMole:
     def __init__(self, atom=None, basis="cc-pvdz", charge=0, spin=0, unit="angstrom", fragments=None,
-                 ensembles=None, fcharge=None, fspin=None, fbasis="same", verbose=0, **mole_kwargs):
+                 ensembles=None, fcharge=None, fspin=None, sym_tol=2e-3, deg_tol=5e-5, fbasis="same", verbose=0, **mole_kwargs):
         self.atom, self.basis, self.charge, self.spin, self.unit = atom, basis, charge, spin, unit
         self.fragments, self.ensembles, self.fcharge, self.fbasis = fragments, ensembles, fcharge, fbasis
         self.fspin = fspin
+        self.sym_tol, self.deg_tol = sym_tol, deg_tol
         self.verbose = verbose
         self.mole_kwargs = mole_kwargs
         self.mol = None
@@ -114,7 +118,15 @@ class FragMole:
             frags.append(FragmentSpec(index=i, atoms=idx, Z=Z, nelec0=int(round(Z - fcharge.get(i, 0))), rows=fragments[i],
                                       twoS0=None if fspin.get(i) is None else int(fspin[i]), fcharge_given=i in fcharge))
         self._shells = {}
-        self.frags = build_members(frags, self.ensembles, mol=self.mol, shells=self._reference)
+        self._geoms = {}
+        self._cfg_cache = {}
+        self.auto_charge, self.numbers = [], {}
+        free, fixed, start = charge_plan(frags, self.ensembles)
+        if free:
+            self.auto_charge = free
+            self.numbers = self._starting_numbers(frags, free, fixed, start)
+        self.frags = build_members(frags, self.ensembles, mol=self.mol, shells=self._reference, numbers=self.numbers,
+                                   cache=self._cfg_cache)
         nel = sum(f.nelec_avg for f in self.frags)
         if abs(nel - mol.nelectron) > 1e-8:
             raise ValueError(
@@ -125,18 +137,94 @@ class FragMole:
         self._fmoles = {}
         return self
 
-    def _reference(self, frag, N):
-        key = (frag.index, int(N))
+    # ------------------------------------------------------------------ automatic electron numbers
+    def mulliken_electrons(self, frags, xc="PBE", grid_level=2):
+        """Mulliken electron number of every fragment (atoms of the fragment) from a Kohn-Sham calculation of the whole molecule."""
+        from pyscf import dft
+        mol = self.mol
+        ks = (dft.RKS(mol) if mol.spin == 0 else dft.UKS(mol))
+        ks.xc, ks.verbose = xc, 0
+        ks.grids.level = grid_level
+        ks.max_cycle = 100
+        ks.kernel()
+        _, chg = ks.mulliken_pop(verbose=0)
+        pop = mol.atom_charges() - np.asarray(chg)
+        return {f.index: float(sum(pop[a] for a in f.atoms)) for f in frags}
+
+    def _starting_numbers(self, frags, free, fixed, start):
+        """Starting electron numbers of the free fragments: the given ones, else the Mulliken populations of a Kohn-Sham calculation
+        of the molecule, scaled to the electrons that the other fragments leave (all numbers >= 0)."""
+        remaining = self.mol.nelectron - fixed
+        if remaining < -1e-9:
+            raise ValueError("the fixed fragment electron numbers exceed the number of electrons of the molecule")
+        guess = dict(start)
+        if len(guess) < len(free):
+            mull = self.mulliken_electrons(frags)
+            for k in free:
+                guess.setdefault(k, max(mull[k], 0.0))
+        tot = sum(guess[k] for k in free)
+        if tot <= 1e-12:
+            guess = {k: remaining / len(free) for k in free}
+        else:
+            guess = {k: guess[k] * remaining / tot for k in free}
+        return guess
+
+    def set_charges(self, numbers, quiet=True):
+        """Rebuild the ensemble members for new electron numbers of the automatic fragments (``{fragment: N}``), keeping the
+        configuration weights ``omega`` of the states that exist before and after."""
+        old = {}
+        for f in self.frags:
+            for m in f.members:
+                if m.group is not None:
+                    old.setdefault(m.group, {})[m.config.name] = m.omega
+        for k in self.auto_charge:
+            self.numbers[k] = float(numbers[k])
+        build_members(self.frags, self.ensembles, mol=self.mol, shells=self._reference, numbers=self.numbers,
+                      cache=self._cfg_cache, quiet=quiet)
+        for f in self.frags:
+            groups = {}
+            for m in f.members:
+                if m.group is not None:
+                    groups.setdefault(m.group, []).append(m)
+            for g, ms in groups.items():
+                om = old.get(g)
+                if om is not None and all(m.config.name in om for m in ms):
+                    x = np.array([om[m.config.name] for m in ms])
+                    if x.sum() > 0:
+                        for m, o in zip(ms, x / x.sum()):
+                            m.omega = float(o)
+                            m.refresh()
+
+    def _geometry(self, frag):
+        """Symmetry analysis of the geometry of fragment ``frag`` (cached)."""
+        if frag.index not in self._geoms:
+            mol = self.mol
+            self._geoms[frag.index] = symdet.FragmentGeometry([mol.atom_coord(i) for i in frag.atoms],
+                                                              [mol.atom_symbol(i) for i in frag.atoms], self.sym_tol)
+        return self._geoms[frag.index]
+
+    def _reference(self, frag, N, full=False):
+        """Shell information of fragment ``frag`` with ``N`` electrons: geometry first (no calculation if the point group has only
+        one-dimensional irreps), the symmetric fractional-occupation reference calculation otherwise (or if ``full``)."""
+        key = (frag.index, int(N), bool(full))
         if key not in self._shells:
-            self._shells[key] = Reference(self.mol, frag, N, self.basis, self.mole_kwargs)
+            geo = self._geometry(frag)
+            if geo.needs_reference or full:
+                obj = Reference(self.mol, frag, N, self.basis, self.mole_kwargs, deg_tol=self.deg_tol, geometry=geo, sym_tol=self.sym_tol)
+            else:
+                obj = NonDegenerate(frag, N, geo)
+            for note in obj.notes:
+                warnings.warn(f"fragment {frag.index} ({N} electrons): {note}")
+            self._shells[key] = obj
         return self._shells[key]
 
-    def shells(self, frag, N=None):
-        """Orbital shells (:class:`f4b.shells.Reference`) of fragment ``frag`` (0-based) with ``N`` electrons (default: the
-        neutral fragment, ``Z - fcharge``): the degenerate groups of orbitals that Hund's rule and the automatic configuration
-        ensembles use.  ``print`` it to see them."""
+    def shells(self, frag, N=None, full=False):
+        """Orbital shells of fragment ``frag`` (0-based) with ``N`` electrons (default: the neutral fragment, ``Z - fcharge``):
+        the degenerate groups of orbitals that Hund's rule and the automatic configuration ensembles use.  ``print`` it to see
+        them.  Fragments whose point group has only one-dimensional irreps are not computed (no degeneracy is possible) unless
+        ``full=True``."""
         f = self.frags[frag]
-        return self._reference(f, f.nelec0 if N is None else N)
+        return self._reference(f, f.nelec0 if N is None else N, full)
 
     @property
     def nfrag(self):
@@ -159,7 +247,8 @@ class FragMole:
     def __repr__(self):
         if self.frags is None:
             return "FragMole(not built)"
-        return "FragMole:\n  " + "\n  ".join(repr(f) for f in self.frags)
+        head = "" if not self.auto_charge else f"  (electron numbers of fragments {self.auto_charge} optimized: now {self.numbers})\n  "
+        return "FragMole:\n  " + head + "\n  ".join(repr(f) for f in self.frags)
 
 
 def M(**kwargs):

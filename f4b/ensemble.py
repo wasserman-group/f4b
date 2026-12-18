@@ -13,7 +13,9 @@ Grammar for ``ensembles`` (a dict keyed by ensemble type; fragments and atoms ar
     }
 
 ``'charge'``: a number is the (average) electron number of the fragment, e.g. 1.4 -> H (weight 0.6) + H- (0.4); an integer
-means no ensemble.  The advanced form ``{0: {'charges': (0, -1), 'weights': (0.3, 0.7)[, 'spins': (0, 1)]}}`` lists the members
+means no ensemble.  ``'auto'`` (or ``True``/``'all'``, or a list of fragments, or ``{0: 'auto'}``, ``{0: ('auto', 3.4)}``) lets the
+P-DFT run optimize the electron numbers: they start from a Mulliken analysis (or the given number) and move to equalize the fragment
+electronegativities (see :mod:`f4b.pdft`).  The advanced form ``{0: {'charges': (0, -1), 'weights': (0.3, 0.7)[, 'spins': (0, 1)]}}`` lists the members
 by hand: ``charges`` relative to the neutral fragment (``fcharge``; ``+1`` = one electron less, ``None`` = no electrons).
 
 Spins (2S = N_alpha - N_beta): the ground-state spin of every member follows Hund's rule (:mod:`f4b.shells`) unless it is
@@ -116,7 +118,8 @@ def _is_number(x):
 
 
 def _normalize(ensembles):
-    """Return ``(charge, spin, config_auto, config_manual)``: charge ``{frag: number | (qs, weights, spins)}``, spin: set of
+    """Return ``(charge, spin, config_auto, config_manual)``: charge ``{frag: number | ('auto', N0 or None) | (qs, weights, spins)}``
+    (``'all'`` as key: every fragment without entry is automatic), spin: set of
     fragments, config_auto ``{frag: options}`` (``frag`` = ``'all'`` for every fragment), config_manual ``{(frag, charge): ...}``."""
     charge, spin, auto, manual = {}, set(), {}, {}
     if ensembles is None or len(ensembles) == 0:
@@ -129,12 +132,24 @@ def _normalize(ensembles):
         if kind == "spin":
             spin.update(int(f) for f in ([spec] if np.isscalar(spec) else spec))
         elif kind == "charge":
+            if spec is True or (isinstance(spec, str) and spec.lower() in ("auto", "all")):
+                charge["all"] = ("auto", None)
+                continue
+            if isinstance(spec, (list, tuple, set)):
+                for fi in spec:
+                    charge[int(fi)] = ("auto", None)
+                continue
             if not isinstance(spec, dict):
-                raise TypeError("ensembles['charge'] must be a dict {fragment: electrons}, e.g. {0: 1.4, 1: 0.6}")
+                raise TypeError("ensembles['charge'] must be a dict {fragment: electrons}, e.g. {0: 1.4, 1: 0.6}, or 'auto' / a list of "
+                                "fragments to optimize the electron numbers")
             for fi, ent in spec.items():
                 if fi in charge:
                     raise ValueError(f"fragment {fi} has more than one charge ensemble")
-                if _is_number(ent):
+                if isinstance(ent, str) and ent.lower() == "auto":
+                    charge[fi] = ("auto", None)
+                elif isinstance(ent, (tuple, list)) and len(ent) == 2 and isinstance(ent[0], str) and ent[0].lower() == "auto":
+                    charge[fi] = ("auto", float(ent[1]))
+                elif _is_number(ent):
                     if ent < 0:
                         raise ValueError(f"fragment {fi}: a negative electron number ({ent})")
                     charge[fi] = float(ent)
@@ -188,8 +203,16 @@ def _hund(f, N, shells):
     return shells(f, N).hund()
 
 
-def _charge_members(f, spec, shells):
-    """Members of fragment ``f`` from the charge ensemble ``spec`` (None: no ensemble)."""
+def _is_auto(spec):
+    return isinstance(spec, tuple) and len(spec) == 2 and spec[0] == "auto"
+
+
+def _charge_members(f, spec, shells, number=None, quiet=False, nmax=None):
+    """Members of fragment ``f`` from the charge ensemble ``spec`` (None: no ensemble).
+
+    An automatic fragment (``spec = ('auto', N0)``) has the current electron number ``number``: the two integers around it, and at an
+    integer ``p`` the members ``p-1, p, p+1`` with weights ``0, 1, 0`` (the neighbours are solved too: they give the left and right
+    slopes of the energy, i.e. the electronegativities on both sides of the cusp)."""
     where = lambda n: f"fragment {f.index} ({n} electrons): "                           # noqa: E731
 
     def member(n, w, s=None, none=False):
@@ -200,8 +223,21 @@ def _charge_members(f, spec, shells):
 
     if spec is None:
         return [member(f.nelec0, 1.0)]
+    if _is_auto(spec):
+        if number is None:
+            raise ValueError(f"fragment {f.index}: no electron number for the automatic charge ensemble (internal error)")
+        if f.fcharge_given and not quiet:
+            warnings.warn(f"fragment {f.index}: fcharge is ignored for the electrons of a charge ensemble")
+        N = float(number)
+        if N < -1e-9:
+            raise ValueError(f"fragment {f.index}: negative electron number {N}")
+        lo = int(np.floor(N + 1e-9))
+        if abs(N - round(N)) < 1e-9:
+            p = int(round(N))
+            return ([member(p - 1, 0.0)] if p >= 1 else []) + [member(p, 1.0)] + ([member(p + 1, 0.0)] if nmax is None or p + 1 <= nmax else [])
+        return [member(lo, lo + 1 - N), member(lo + 1, N - lo)]
     if isinstance(spec, float):
-        if f.fcharge_given:
+        if f.fcharge_given and not quiet:
             warnings.warn(f"fragment {f.index}: fcharge is ignored for the electrons of a charge ensemble (the electron number "
                           f"{spec:g} is used); it only defines which member is 'neutral' for fspin")
         lo = int(np.floor(spec + 1e-9))
@@ -220,14 +256,50 @@ def _charge_members(f, spec, shells):
     return members
 
 
-def build_members(frags, ensembles, mol=None, shells=None):
+def charge_plan(frags, ensembles):
+    """Electron numbers of the charge ensemble: ``(free, fixed_total, start)``.
+
+    ``free``: fragments whose electron numbers are optimized (automatic charge ensemble), ``fixed_total``: average electrons of all
+    the other fragments, ``start``: given starting numbers ``{fragment: N0}`` of the free fragments that have one."""
+    charge, _, _, _ = _normalize(ensembles)
+    if "all" in charge:
+        default = charge.pop("all")
+        for f in frags:
+            charge.setdefault(f.index, default)
+    free, fixed, start = [], 0.0, {}
+    for f in frags:
+        spec = charge.get(f.index)
+        if _is_auto(spec):
+            free.append(f.index)
+            if spec[1] is not None:
+                start[f.index] = spec[1]
+        elif spec is None:
+            fixed += f.nelec0
+        elif isinstance(spec, float):
+            fixed += spec
+        else:
+            qs, w, _ = spec
+            fixed += sum(wi * (f.nelec0 - (f.nelec0 if q is None else int(q))) for q, wi in zip(qs, w))
+    return free, fixed, start
+
+
+def build_members(frags, ensembles, mol=None, shells=None, numbers=None, cache=None, quiet=False):
     """Fill ``frags[i].members`` according to the ``ensembles`` specification.
+
+    ``numbers``: current electron numbers ``{fragment: N}`` of the fragments with an automatic charge ensemble; ``cache``: dict that
+    keeps the configuration states between calls (same state objects, same constrained SCF); ``quiet``: no warnings (rebuilds).
 
     ``shells(frag, N)`` returns the :class:`f4b.shells.Reference` of a fragment with ``N`` electrons (Hund's rule spins and
     the automatic configuration states)."""
     from .cdft import ConfigState, Constraint
     by_index = {f.index: f for f in frags}
     charge, spin, auto, manual = _normalize(ensembles)
+    if "all" in charge:
+        default = charge.pop("all")
+        for f in frags:
+            charge.setdefault(f.index, default)
+    cache = {} if cache is None else cache
+    numbers = numbers or {}
     for name, keys in (("charge", charge), ("config", [k for k in auto if k != "all"] + [k[0] for k in manual])):
         for fi in keys:
             if fi not in by_index:
@@ -243,7 +315,8 @@ def build_members(frags, ensembles, mol=None, shells=None):
     if both:
         raise ValueError(f"fragment(s) {sorted(both)}: the configuration ensemble is either automatic or given by hand, not both")
     for f in frags:
-        members = _charge_members(f, charge.get(f.index), shells)
+        members = _charge_members(f, charge.get(f.index), shells, numbers.get(f.index), quiet,
+                                  nmax=None if mol is None else mol.nelectron)
         used = {m.charge for m in members}
         for (fi, q) in manual:
             if fi == f.index and q not in used:
@@ -260,9 +333,13 @@ def build_members(frags, ensembles, mol=None, shells=None):
                 if found:
                     om = _initial_omega(f, m, opts.get("omega"), len(found))
                     for k, (desc, cons) in enumerate(found):
-                        st = ConfigState([Constraint.from_vector(v, s, pop, label=desc) for v, s, pop in cons])
-                        st.name, st.desc = f"{f.index}:{m.charge}:{k}", desc
-                        st.bind(mol)
+                        name = f"{f.index}:{m.charge}:{k}"
+                        st = cache.get((name, desc, opts.get("fill", "holes")))
+                        if st is None:
+                            st = ConfigState([Constraint.from_vector(v, s, pop, label=desc) for v, s, pop in cons])
+                            st.name, st.desc = name, desc
+                            st.bind(mol)
+                            cache[(name, desc, opts.get("fill", "holes"))] = st
                         expanded.append(Member(m.na, m.nb, 0.0, charge=m.charge, config=st, group=key, omega=float(om[k]),
                                                gweight=m.weight))
                     n_auto += 1
@@ -281,7 +358,7 @@ def build_members(frags, ensembles, mol=None, shells=None):
                     expanded.append(Member(m.na, m.nb, 0.0, charge=m.charge, config=st, group=key, omega=float(o), gweight=m.weight))
                 continue
             expanded.append(m)
-        if opts is not None and n_auto == 0:
+        if opts is not None and n_auto == 0 and not quiet:
             warnings.warn(f"fragment {f.index}: no member has a partly filled degenerate shell, so the configuration ensemble "
                           "is not needed (a single configuration is used)")
         members = expanded

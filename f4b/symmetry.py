@@ -18,8 +18,90 @@ from pyscf.dft import numint
 
 
 def _members_key(frag):
-    return tuple((m.na, m.nb, round(m.weight, 12), round(m.flip, 12)) for m in frag.members), \
+    return tuple((m.na, m.nb, round(m.weight, 6), round(m.flip, 6)) for m in frag.members), \
         round(frag.Z, 8), frag.nelec0
+
+
+def _householder(a, b):
+    w = a - b
+    if np.linalg.norm(w) < 1e-12:
+        return np.eye(3)
+    w = w / np.linalg.norm(w)
+    return np.eye(3) - 2.0 * np.outer(w, w)
+
+
+def point_group_operations(X, sym, tol, scaled=False):
+    """All orthogonal operations (proper and improper, about the centroid) that map the atoms ``X`` (n x 3, bohr, species ``sym``)
+    onto themselves within ``tol`` (atoms are matched within 10*tol): list of ``(R, perm)`` with ``R (x_i - c) = x_perm[i] - c``.
+    Collinear sets only give the reflections that swap atoms (use the axial group of a linear molecule instead).
+    ``scaled=True`` scales the tolerance of the distance/dot-product tests with the size of the molecule (a coordinate error
+    ``tol`` changes a dot product by ~``tol`` times the radius); the default keeps the plain tolerance."""
+    c = X.mean(axis=0)
+    Y = X - c
+    n = len(Y)
+    norms = np.linalg.norm(Y, axis=1)
+    dtol = tol * (1.0 + 2.0 * norms.max()) if scaled else tol
+    ntol = 2.0 * tol if scaled else tol
+    if norms.max() < tol:
+        return [(np.eye(3), list(range(n)))]
+    i0 = int(np.argmax(norms))
+    u0 = Y[i0] / norms[i0]
+    perp = Y - np.outer(Y @ u0, u0)
+    pn = np.linalg.norm(perp, axis=1)
+    basis = [i0]
+    if pn.max() > tol:
+        i1 = int(np.argmax(pn))
+        u1 = perp[i1] / pn[i1]
+        basis.append(i1)
+        perp2 = perp - np.outer(perp @ u1, u1)
+        pn2 = np.linalg.norm(perp2, axis=1)
+        if pn2.max() > tol:
+            basis.append(int(np.argmax(pn2)))
+    k = len(basis)
+    B = Y[basis].T                                       # 3 x k
+
+    def images(i, prev):
+        out = []
+        for j in range(n):
+            if sym[j] != sym[i] or abs(norms[j] - norms[i]) > ntol:
+                continue
+            if all(abs(Y[j] @ Y[jp] - Y[i] @ Y[ip]) < dtol for ip, jp in zip(basis, prev)):
+                out.append(j)
+        return out
+
+    cands = []
+    for j0 in images(basis[0], []):
+        if k == 1:
+            cands.append(_householder(Y[basis[0]], Y[j0]))
+            continue
+        for j1 in images(basis[1], [j0]):
+            if k == 2:
+                for s in (1.0, -1.0):
+                    Bm = np.column_stack([B, np.cross(B[:, 0], B[:, 1])])
+                    Ym = np.column_stack([Y[j0], Y[j1], s * np.cross(Y[j0], Y[j1])])
+                    cands.append(Ym @ np.linalg.inv(Bm))
+            else:
+                for j2 in images(basis[2], [j0, j1]):
+                    Ym = np.column_stack([Y[j0], Y[j1], Y[j2]])
+                    cands.append(Ym @ np.linalg.inv(B))
+    out = []
+    for R in cands:
+        if np.abs(R.T @ R - np.eye(3)).max() > 10 * tol:
+            continue
+        Z = Y @ R.T
+        perm = []
+        ok = True
+        for i in range(n):
+            d = np.linalg.norm(Y - Z[i], axis=1)
+            j = int(np.argmin(d))
+            if d[j] > 10 * tol or sym[j] != sym[i]:
+                ok = False
+                break
+            perm.append(j)
+        if ok and len(set(perm)) == n:
+            out.append((R, perm))
+    return out
+
 
 
 class FragSymmetry:
@@ -34,80 +116,10 @@ class FragSymmetry:
 
     # ------------------------------------------------------------------ operations
     def _admissible_rotations(self):
-        mol, tol = self.mol, self.tol
-        X = mol.atom_coords()
-        sym = [mol.atom_symbol(i) for i in range(mol.natm)]
-        c = X.mean(axis=0)
-        Y = X - c
-        n = len(Y)
-        norms = np.linalg.norm(Y, axis=1)
-        if norms.max() < tol:
-            return [(np.eye(3), list(range(n)))]
-        i0 = int(np.argmax(norms))
-        u0 = Y[i0] / norms[i0]
-        perp = Y - np.outer(Y @ u0, u0)
-        pn = np.linalg.norm(perp, axis=1)
-        basis = [i0]
-        if pn.max() > tol:
-            i1 = int(np.argmax(pn))
-            u1 = perp[i1] / pn[i1]
-            basis.append(i1)
-            perp2 = perp - np.outer(perp @ u1, u1)
-            pn2 = np.linalg.norm(perp2, axis=1)
-            if pn2.max() > tol:
-                basis.append(int(np.argmax(pn2)))
-        k = len(basis)
-        B = Y[basis].T                                       # 3 x k
+        mol = self.mol
+        return point_group_operations(mol.atom_coords(), [mol.atom_symbol(i) for i in range(mol.natm)], self.tol)
 
-        def images(i, prev):
-            out = []
-            for j in range(n):
-                if sym[j] != sym[i] or abs(norms[j] - norms[i]) > tol:
-                    continue
-                if all(abs(Y[j] @ Y[jp] - Y[i] @ Y[ip]) < tol for ip, jp in zip(basis, prev)):
-                    out.append(j)
-            return out
-
-        cands = []
-        for j0 in images(basis[0], []):
-            if k == 1:
-                cands.append(self._householder(Y[basis[0]], Y[j0]))
-                continue
-            for j1 in images(basis[1], [j0]):
-                if k == 2:
-                    for s in (1.0, -1.0):
-                        Bm = np.column_stack([B, np.cross(B[:, 0], B[:, 1])])
-                        Ym = np.column_stack([Y[j0], Y[j1], s * np.cross(Y[j0], Y[j1])])
-                        cands.append(Ym @ np.linalg.inv(Bm))
-                else:
-                    for j2 in images(basis[2], [j0, j1]):
-                        Ym = np.column_stack([Y[j0], Y[j1], Y[j2]])
-                        cands.append(Ym @ np.linalg.inv(B))
-        out = []
-        for R in cands:
-            if np.abs(R.T @ R - np.eye(3)).max() > 10 * tol:
-                continue
-            Z = Y @ R.T
-            perm = []
-            ok = True
-            for i in range(n):
-                d = np.linalg.norm(Y - Z[i], axis=1)
-                j = int(np.argmin(d))
-                if d[j] > 10 * tol or sym[j] != sym[i]:
-                    ok = False
-                    break
-                perm.append(j)
-            if ok and len(set(perm)) == n:
-                out.append((R, perm))
-        return out
-
-    @staticmethod
-    def _householder(a, b):
-        w = a - b
-        if np.linalg.norm(w) < 1e-12:
-            return np.eye(3)
-        w = w / np.linalg.norm(w)
-        return np.eye(3) - 2.0 * np.outer(w, w)
+    _householder = staticmethod(_householder)
 
     def _build(self):
         fmol, mol = self.fmol, self.mol

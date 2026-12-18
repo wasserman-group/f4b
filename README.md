@@ -52,6 +52,7 @@ print(mf.e_tot, mf.Ep)
   `functional-T` (non-additive kinetic/XC functional), `inversion` (Kohn-Sham inversion of `n_f`) and
   `reference` (match a reference density, e.g. from HF, CCSD or a larger KS calculation).
 * Any number of fragments (tested up to 4: H3+, H2O in three fragments, NH3 in four).
+* Automatic electron numbers (`'charge': 'auto'`): the fragment electron numbers are optimized during the run by equalizing the fragment electronegativities (cusps at integers included), starting from a Mulliken analysis.
 * Ensembles of fragments from simple inputs: fractional **electron numbers** per fragment (`{'charge': {0: 1.4, 1: 0.6}}`: the ions and weights are
   worked out), **spin** symmetrization of open-shell fragments, and **configuration** ensembles of degenerate shells (`{'config': [0]}`: the
   degenerate orbitals, their filling and the states are found automatically; the weights are optimized during the run).
@@ -131,7 +132,8 @@ mf.Ep               # partition energy  Ep = e_tot - e_f
 mf.Vp               # partition potential, AO matrix (2, nao, nao) if spin-resolved
 mf.converged        # see "Accuracy and practical advice"
 mf.make_rdm1()      # (2, nao, nao): sum of the fragment spin densities;  make_rdm1(frag=0) for one fragment
-mf.scf_summary      # dict: Ts, E_ext, E_H, E_xc, E_nn, per-fragment energies, niter, ...
+mf.scf_summary      # dict: Ts, E_ext, E_H, E_xc, E_nn, non-additive terms (*_nad), Ef_scf, ensemble_energies, per-fragment energies, niter, ...
+mf.analyze()        # report: components of E, E_f and E_p (Ts, E_ext, E_H, E_xc, E_nn), Ef_scf, SCF energies of the ensemble members, inversion status
 ```
 
 ### Compare with a plain Kohn-Sham calculation
@@ -155,6 +157,7 @@ Use `grid_level=6` (the default) in both runs when comparing energies to better 
 | `fragments` | `{fragment: [atoms]}`, **0-based**; must contain every real atom exactly once. Default (`None`): one fragment per atom |
 | `ensembles` | dict of ensembles (electron numbers, spin symmetrization, degenerate configurations), see [Ensembles](#ensembles). Default: none |
 | `fcharge` | `{fragment: charge}`: charge of an ion fragment **without** charge ensemble, e.g. `{0: 1}` for He+ in HeH+. Missing fragments are neutral |
+| `sym_tol`, `deg_tol` | tolerances of the automatic shells: geometry (bohr, default 2e-3) and orbital energies (Eh, default 5e-5), see [Spin and shells](#spin-and-shells-hunds-rule) |
 | `fspin` | `{fragment: 2S}` with `2S = N_alpha - N_beta` (as `spin` in PySCF; multiplicity = 2S + 1): spin of the fragment. Default: the ground-state spin by Hund's rule. Example: `{0: 0}` forces a singlet O atom |
 
 Everything that takes a fragment or atom number is **0-based**, like PySCF (`frag=` in `make_rdm1`/`eval_density`, keys
@@ -219,6 +222,61 @@ Every member gets its ground-state spin (Hund's rule; `fspin` for the neutral me
 neutral fragment (`Z - fcharge` electrons; `+1` = one electron fewer, `-1` = one more, `None` = no electrons at all: zero density, no calculation), `weights`
 are the total weights of the members (summing to 1) and `spins` the `2S` of each member (`None` = default); `spins` overrides `fspin`. It allows non-adjacent members.
 
+#### Automatic electron numbers: `'charge': 'auto'`
+
+The electron numbers of the fragments are themselves part of the P-DFT minimization: `E_f` has to be minimized over the `N_alpha` too (with `sum N_alpha` fixed). Instead of scanning
+fixed sets of numbers and repeating the whole calculation for each (a double minimization), `ensembles={'charge': 'auto'}` optimizes them **during the run**:
+
+```python
+mol = fgto.M(atom='Li 0 0 0; H 0 0 3.014', unit='bohr', basis='cc-pvdz', fragments={0: [0], 1: [1]},
+             ensembles={'charge': 'auto', 'spin': [0, 1]})
+mf = pdft.RKS(mol, method='reference', ref_dm=ref_dm, maxiter=150)      # ref_dm: a plain KS (or better) calculation
+mf.kernel()
+mf.charges            # {0: 3.0, 1: 1.0}   optimized electron numbers
+```
+
+Forms: `'auto'` (or `True`, `'all'`): every fragment; `[0, 1]`: the listed fragments, the others keep their integer numbers; `{0: 'auto', 1: 'auto', 2: 1.0}`: mix with fixed numbers; `{0: ('auto', 3.4), 1: ('auto', 0.6)}`: with
+starting numbers. The free fragments share the electrons that the others leave; with a single free fragment there is nothing to optimize. It combines with `'spin'`, `'config'` (the configuration groups follow the electron numbers) and `frag_symm`
+(equivalent fragments keep equal numbers).
+
+**How it works** (Zhang & Wasserman, J. Chem. Phys. 156, 224113 (2022); Tang, Nafziger & Wasserman, Phys. Chem. Chem. Phys. 14, 7780 (2012)):
+
+* *Start*: the Mulliken populations of a Kohn-Sham (PBE) calculation of the molecule, summed over the atoms of each fragment (or the numbers you give). The starting numbers are therefore fractional.
+* *Gradient*: at the minimum all fragment electronegativities `chi_alpha = -dE'_alpha/dN_alpha` are equal, with `E'` the fragment energy that includes `v_p`. In the ensemble construction `E'` is piecewise linear between integers, so for
+  `N_alpha` between `p` and `p+1`, `chi_alpha = E'(p) - E'(p+1)`: exactly the SCF energies of the ensemble members (see the report above), so the gradient costs nothing extra.
+* *Update*, once per iteration together with the `v_p` update: `N_alpha += Gamma (chi_alpha - mean chi)` (`charge_step`), limited to `charge_maxstep` per iteration, never below zero, with the step size halved when the direction oscillates.
+* *Cusps*: at an integer `p`, `E'` has a cusp (left slope `E'(p) - E'(p-1)`, right slope `E'(p+1) - E'(p)`) and the minimum often sits exactly there (strongly different electronegativities: LiH, HF, HeH+: the fragments are
+  integer ions or atoms). A step never crosses an integer: it stops there, the fragment is then solved with the members `p-1, p, p+1` (weights 0, 1, 0: the neighbours give both slopes) and it stays at the cusp as long as a common
+  chi lies between its two slopes (KKT condition); otherwise it leaves to the side where the energy decreases.
+* *Gate*: the electronegativities are meaningless while `v_p` is far from converged (the isolated fragments only know their own electronegativity and would send all the electrons to the more electronegative fragment). The electron numbers move only when
+  the residual (`|dVp|`, `L1` for `reference`) is below a gate: by default (`charge_gate='auto'`) half of the residual of the first iteration, and after each move the residual it had at the move (`v_p` has to relax back), relaxed 5% per held iteration.
+* The best iterate (smallest residual) is returned with *its* electron numbers; `mf.history[i]['N']`, `['charge_err']` (largest chi difference), `['charge_stuck']` (fragments at a cusp), `['charge_gl']`, `['charge_gr']` (slopes) document the path, and the report
+  prints the final numbers with the electronegativities and the status (`fractional`, `cusp (integer)`).
+
+Options: `optimize_charges` (`None`: on for `'auto'`; `False` keeps the Mulliken numbers), `charge_step` (0.3), `charge_maxstep` (0.25), `charge_tol` (2e-3 Eh: converged when the chi differences are below it and the numbers stop moving),
+`charge_start` (2), `charge_every` (1), `charge_gate` (`'auto'`, a number, or `None`). Save/restart stores the numbers.
+
+**What was found** (PBE, cc-pVDZ unless stated; `reference` method unless stated):
+
+| system | result | check |
+|---|---|---|
+| LiH, R = 3.014 and 5.0 bohr | `N_Li = 3, N_H = 1` (cusp) in 10-25 iterations | nested scan at fixed numbers (8 values of `N_Li`, 120 iterations each): `E_f` has slopes -0.146 (left) and +0.765 Eh/e- (right) of 3; `E_f(3,1)` agrees with the run to 4e-6 Eh. The run reaches the cusp in 10-25 iterations; the scan used 8 x 120 iterations (v_p converged to the same level) |
+| HF (F + H, 6-31G, configuration ensembles) | `N_F = 9, N_H = 1` (cusp), F configuration weights optimized together | |
+| HeH+ (R = 1.459 bohr) | `N_He = 2, N_H = 0` (He + proton) | the more electronegative He takes both electrons, as in the 2022 paper (channel II) |
+| H2 (functional-T) | `N = (1, 1)` (cusp) from a start of (1.2, 0.8) | symmetric |
+| H3+ (equilateral, no symmetry) | about `(0.53, 0.73, 0.74)` | nested profile along `(N0, (2-N0)/2, (2-N0)/2)`: minimum at `N0 = 0.55` (slope -0.043 at 0.5, +0.037 at 0.6); `E_f` at the symmetric 2/3 is 4 mEh higher |
+| H2+ (exact one-electron mode, functional-T + DIIS) | moves from (0.85, 0.15) to about (0.5, 0.5) within +-0.03 | limited by the jitter of `v_p` |
+
+**Limits, read before using:**
+
+* The result is only as good as the convergence of `v_p`. For a cusp the answer is robust (the electronegativity differences are large compared to the error), but when the optimum is *fractional* the landscape of `E_f(N)` is flat
+  (curvature of about 0.25 Eh/e-^2 for H3+) and an error of 0.01-0.02 Eh in chi moves the numbers by 0.05-0.1: the printed `charge_err` and the residual tell how much to trust it, and `converged` stays `False` until the electronegativities agree within `charge_tol`.
+  The `reference` method converges `v_p` most steadily; `functional-T` and `inversion` often stall at `|dVp|` around 0.1 (see the limitations), where the numbers are only indicative. Starting a second run with `restart=` continues from the numbers and `v_p`.
+* Equivalent fragments are not guaranteed to keep equal numbers without `frag_symm`: for the equilateral H3+ the minimum is symmetry-broken (see the table), so `frag_symm='auto'` (equal numbers) gives a different, higher `E_f`.
+* Needs at least two free fragments. The members at integer numbers are solved with their neighbours, so a fragment at a cusp costs about 1.5 times the SCFs of a fractional one.
+* Only adjacent integers are used (`floor(N)`, `ceil(N)`); the advanced explicit charge form (`charges`/`weights`) is not optimized.
+* The starting Mulliken analysis uses a PBE calculation of the whole molecule (a few seconds for small molecules) at `fgto.M` time.
+
 ### `'spin'`: spin-symmetrized fragments
 
 A fragment (or a list of fragments) whose open-shell members are averaged with their spin-flipped partner (half of the weight each).
@@ -271,20 +329,40 @@ The weights are stored in `mf.omega[(fragment, charge)]` (`charge` relative to t
 
 #### Spin and shells (Hund's rule)
 
-For a fragment with `N` electrons, `f4b` runs a small calculation of the isolated fragment (no ghost atoms, LDA, spin-restricted) with **fractional
-occupations**: `N/2` electrons per spin, shared equally by groups of degenerate orbitals. The density is then spherical (atoms) or cylindrical/symmetric,
-and the degenerate orbitals are exactly degenerate (energies equal within 5e-5 Eh). The orbitals are filled in order of energy; the last, partly
-filled group (`d` orbitals, `k` electrons) gets its electrons parallel first, so `N_alpha - N_beta = min(k, 2d - k)` (Hund's rule). It costs a fraction of a second for
-small fragments (a few seconds for benzene) and is done once per fragment and electron number.
+The spin and the degenerate shells of a fragment with `N` electrons are found in three tiers, cheapest first:
+
+1. **Geometry** (no calculation). `f4b` finds the point group of the fragment geometry (atoms matched within `sym_tol`, default 2e-3 bohr). Orbitals can be
+   degenerate *by symmetry* only if the group has irreducible representations of dimension > 1, which is the case when some operation is not an involution
+   (a 3-fold rotation, S4, ...) and for atoms and linear molecules. Fragments whose group has only one-dimensional irreps (C1, Cs, C2v, C2h, D2, D2h: H2O, O3, ethylene, ...)
+   are **done here**: closed shell or doublet (lowest spin), no configuration ensemble, no shell calculation.
+2. **Energy.** Otherwise `f4b` runs a small calculation of the isolated fragment (no ghost atoms, LDA, spin-restricted) on the *symmetrized* geometry, with **fractional
+   occupations**: `N/2` electrons per spin, shared equally by groups of orbitals closer than `deg_tol` (default 5e-5 Eh). The density is then spherical (atoms) or has the
+   full symmetry of the molecule, and degenerate orbitals are degenerate to ~1e-7 Eh. The orbitals are filled in order of energy; the last, partly
+   filled group (`d` orbitals, `k` electrons) gets its electrons parallel first, so `N_alpha - N_beta = min(k, 2d - k)` (Hund's rule). It takes a fraction of a second for
+   atoms and small molecules (about one second for benzene) and is done once per fragment and electron number.
+3. **Cross-check.** The energy groups are tested against the symmetry operations: a cluster of orbitals that is not one irreducible representation (for example the sigma_g/sigma_u pair of a
+   stretched H2, which is not degenerate by symmetry however close in energy) is split, and a warning is issued. Atoms and linear molecules are tested with rotation characters.
 
 ```python
-print(mol.shells(0))        # shells of fragment 0 (neutral): degeneracy, energy, electrons, main AO components, Hund spin
-print(mol.shells(0, 8))     # ... of the member with 8 electrons
+print(mol.shells(0))              # shells of fragment 0 (neutral): degeneracy, energy, electrons, main AO components, Hund spin
+print(mol.shells(0, 8))           # ... of the member with 8 electrons
+print(mol.shells(0, 10, full=True))   # force the calculation for a fragment that the geometry already excluded
 ```
 
-This works for atoms, linear molecules and symmetric molecules (the benzene cation gives the two orientations of its e1g hole). Molecules without
-degenerate orbitals (H2O, O3, ...) have non-degenerate shells: closed shells for an even number of electrons, doublets for an odd one, and no configuration ensemble. Limits:
-the shells are those of the isolated, symmetric fragment; the aufbau order is the LDA one (transition metals, with close 3d/4s orbitals, were not tested: use `fspin`); if the spin is forced
+Options of `fgto.M`: `sym_tol` (bohr; the tolerance on distances in the point-group search, atoms are matched within 10x that; geometries rounded to 3 decimals or with noise up to a few 1e-3 bohr are
+symmetrized automatically, the warning says by how much) and `deg_tol` (Eh; orbital energies closer than this are one group in the energy tier).
+
+**When the answer is not conclusive, `f4b` warns instead of guessing:**
+
+* the geometry is *nearly* but not within `sym_tol` of a more symmetric one (or the operations found do not form a group: noise larger than `sym_tol`): the orbital energies decide and a split pair is not
+  treated as degenerate. Increase `sym_tol` (e.g. `sym_tol=1e-2`) if the fragment should be symmetric;
+* orbitals at the frontier that are almost but not exactly degenerate (separation between `deg_tol` and 1e-3 Eh, or less than 100 times the spread inside the groups): the ground state may be
+  ambiguous (Jahn-Teller-like cases, stretched bonds); set `fspin` or the states by hand;
+* a cluster that is not one irreducible representation, or a shell that is not a shell of a spherical atom, or a reference calculation that did not converge.
+
+This works for atoms, linear molecules and symmetric molecules; tested: F, O, C and ions, CO, O2 and ions, NO, benzene and its ions (also with rounded or noisy coordinates), CH4+ (Td), NH3 (C3v), allene+ (D2d, which has an S4 axis),
+H2O and O3 (no degeneracy), stretched H2 and LiH. Limits: the shells are those of the isolated, symmetric fragment; the aufbau order is the LDA one (transition metals, with close 3d/4s orbitals, were not tested:
+use `fspin`); molecules that are neither linear nor atoms need an exact enough geometry (the tolerance is geometric, not energetic); if the spin is forced
 so that both spin channels are partly filled (a singlet O atom) the states are the products (3 x 3 = 9), up to a limit of 60 states.
 
 #### States by hand
@@ -332,6 +410,8 @@ Results and tools:
 | attribute / method | |
 |---|---|
 | `mf.e_tot`, `mf.e_f`, `mf.Ep`, `mf.Vp`, `mf.scf_summary` | energies and potential |
+| `mf.analyze()`, `mf.components` | report and numbers of the energy components (whole, fragments, non-additive), `Ef_scf`, SCF energies of the ensemble members, inversion status |
+| `mf.charges` | electron numbers of the fragments with an automatic charge ensemble (`'charge': 'auto'`) |
 | `mf.converged`, `mf.niter`, `mf.history` | convergence information (per-iteration `Ef`, `dEf`, `\|dVp\|`, L1) |
 | `mf.make_rdm1(frag=None)`, `mf.eval_density(coords, frag=None)` | fragment densities on the AO basis or on any grid |
 | `mf.eval_Vp(coords, spin=None)` | local potential `Vp(r)` implied by the AO matrix (approximate) |
@@ -340,6 +420,53 @@ Results and tools:
 
 `E_total` is computed **once at the end**, from a Kohn-Sham inversion of the final `n_f`
 (`E = Ts + E_ext + E_H + E_xc + E_nn`), and `Ep = E_total - E_f`.
+
+### Energy analysis: non-additive components, `Ef_scf`, ensemble energies and the inversion status
+
+At the end of a run (`verbose >= 1`; always available as `mf.analyze()`) `f4b` prints a report with the energy components of the whole system, of the fragments and their
+**non-additive** parts, `F^nad = F[n_f] - sum_alpha F_alpha[n_alpha]` for `F = Ts, E_ext, E_H, E_xc, E_nn` (for ensembles, the fragment terms are the weighted averages over the members, like `E_f`). They add up
+to the partition energy, `Ep = E[n_f] - E_f = Ts^nad + E_ext^nad + E_H^nad + E_xc^nad + E_nn^nad` (E_ext^nad is the interaction of each fragment density with the nuclei of the other fragments, E_H^nad
+the Hartree interaction between fragments, E_nn^nad the nuclear repulsion between fragments). Everything comes from quantities that are already available (traces with AO matrices, one Hartree and one xc
+evaluation per fragment member): no extra SCF or inversion is run.
+
+```
+---- P-DFT analysis: method functional, xc PBE (fragments: PBE), NOT converged after 3 iterations ----
+Energy components (Eh)         whole system   sum of fragments    non-additive
+  Ts                       101.75158872      102.39946233     -0.64787361
+  E_ext                   -254.59603047     -237.99258567    -16.60344480
+  E_H                       61.24142170       52.34062078      8.90080092
+  E_xc                     -11.44416644      -11.20654421     -0.23762223
+  E_nn                       5.19330641        0.00000000      5.19330641
+  total  (E | E_f | E_p)      -97.85388009      -94.45904677     -3.39483332
+  check: sum of fragment components - E_f = 1.4e-14; E_p = E - E_f = -3.39483332; sum of non-additive terms - E_p = -2.5e-14
+  int n_f v_p dr = -82.33890873;  Ef_scf = E_f + int n_f v_p = -176.79795549  (= sum of the fragment SCF energies, v_p included)
+Fragment SCF energies E'_i = E_i + Tr[D_i v_p] of the ensemble members (v_p included; E_alpha' = sum_i w_i E'_i):
+  f0_ensemble_energies: [-172.48186787, -172.48186787, -172.48059077]
+  f1_ensemble_energies: [-4.31608762]
+  fragment 0: E_f0' = -172.48186787
+    [0] (5,4) b-hole0            charge +0  weight 1.000000  omega=1.0000   E' = -172.48186787
+    [1] (5,4) b-hole1            charge +0  weight 0.000000  omega=0.0000   E' = -172.48186787
+    [2] (5,4) b-hole2            charge +0  weight 0.000000  omega=0.0000   E' = -172.48059077
+  fragment 1: E_f1' = -4.31608762
+    [0] (1,0)                    charge +0  weight 1.000000   E' = -4.31608762
+Kohn-Sham inversion of n_f (gives Ts, hence E and E_p): converged (|grad| = 5.3e-06, regularization 0.0001, 11 optimizer iterations; ...)
+```
+(HF, sto-3g, `{'charge': {0: 9.0, 1: 1.0}, 'config': [0]}`, 3 iterations of `functional-T`: one component for H, three configuration states for F.)
+
+* **`Ef_scf = E_f + ∫ n_f(r) v_p(r) dr`** is the sum of the fragment SCF energies, the energies of the fragment calculations that *include* `v_p` (the integral is `Tr[D_f V_p]`, cheap). It is **not** `E_f - ∫ n_f v_p`.
+  **`∫ n_f v_p`, hence `Ef_scf` and the SCF energies below, depends on the arbitrary additive constant of `v_p`** (`E_f` and `E_p` do not): compare them only for the same gauge of `v_p`.
+* **SCF energies of the ensemble components.** Every fragment is an ensemble of calculations (charge members, configuration states; spin-flip partners share the energy of their member). Their SCF energies `E'_i = E_i + Tr[D_i V_p]`
+  are printed per fragment as `f0_ensemble_energies: [...]` and with a description (electrons `(N_alpha, N_beta)`, configuration state, charge relative to the neutral fragment, weight, configuration weight `omega`);
+  `E_alpha' = sum_i w_i E'_i` (`w_i` includes the weight inside a configuration group). Members with zero weight (for example the neighbours at an integer electron number) are solved and listed too.
+  Programmatically: `mf.scf_summary['ensemble_energies'] = {fragment: array}` in the order of `mol.frags[fragment].members`, and `mf.components['ensemble']` (list per fragment of dicts with `label`, `na`, `nb`, `charge`, `weight`,
+  `omega`, `E_scf` and `E`, the energy without `v_p`).
+* **Inversion status.** The whole-system terms use the final Kohn-Sham inversion of `n_f`, so the report states whether it converged, its gradient norm, the regularization it ended with, the optimizer iterations and the density error
+  `∫|n_inv - n_f|`. If it did not converge the report warns that the terms are less reliable. The components of the whole system are evaluated on the *inverted* density: with a regularized or inexact inversion they move with the
+  regularization much more than their sum `E` does (in an H2 example, `Ts` changed by 5e-2 Eh and `E` by 1e-4 Eh between two runs that ended with regularization 1e-4 and 1e-3).
+* In the **inversion** method every iteration line also reports its inversion: `inv: conv |g|=2.1e-10 reg=0.001 nit=3 dn=1.0e-01` (`conv` / `NOT CONV`, gradient norm, regularization, optimizer iterations and
+  the integrated density error `∫|n_inv - n_f|`). The same values are stored per iteration in `mf.history` (`inv_ok`, `inv_g`, `inv_reg`, `inv_nit`, `inv_dn`).
+* Programmatic access: `mf.components` (dict with `whole`, `fragments`, `per_fragment`, `nad`, `int_n_vp`, `Ef_scf`, `ensemble`, `charges`, `inversion`) and the keys `Ts_nad`, `E_ext_nad`, ... `Ef_scf`, `ensemble_energies`,
+  `inv_converged` in `mf.scf_summary`; `mf.analyze(fragments=True)` adds a table with the components of every fragment. In the exact one-electron mode `E_H = E_xc = 0` and no inversion is used.
 
 ## Options
 
@@ -364,6 +491,8 @@ Set options as keywords: `pdft.RKS(mol, method=..., name=value)`. Unknown names 
 | `restart` | `None` | file from `mf.save`: `Vp0` + `dm0` + configuration weights of that run |
 | `accel`, `diis_space`, `diis_start` | `None`, 8, 2 | `accel='diis'` enables Pulay extrapolation of `Vp` |
 | `optimize_omega`, `omega_maxiter` | auto, 20 | optimization of configuration weights |
+| `optimize_charges`, `charge_step`, `charge_maxstep`, `charge_tol` | auto, 0.3, 0.25, 2e-3 | automatic charge ensemble (`'charge': 'auto'`): optimization of the fragment electron numbers, step size `Gamma`, largest step, tolerance on the electronegativity differences (Eh) |
+| `charge_start`, `charge_every`, `charge_gate` | 2, 1, `'auto'` | the electron numbers move after this iteration, every this many iterations and only when the residual is below the gate |
 | `diverge_factor` | 20 | stop and keep the best iterate if the residual grows by this factor |
 | `ref_dm`, `nref` | `None` | reference density |
 | `verbose` | 1 | 0 = silent, 1 = one line per iteration |
@@ -371,7 +500,7 @@ Set options as keywords: `pdft.RKS(mol, method=..., name=value)`. Unknown names 
 ## Examples
 
 The folder `examples/` has a notebook for each of the cases below (H2, H2 with fractional electrons, H2+, H3+, H6 chain, HeH+, LiH, HF, CO2) and
-two about the tools (`Shells_and_Hund_example`, `Restart_example`).
+three about the tools (`Shells_and_Hund_example`, `Restart_example`, `AutoCharge_example`: automatic electron numbers).
 
 ### Fragments with fractional charge: LiH
 
@@ -631,6 +760,7 @@ Notes on `Vp`:
 * In the one-electron mode `inversion` and `reference` converge slowly; configuration ensembles are not supported.
 * Automatic configuration ensembles need *exactly degenerate* shells in the symmetric isolated fragment (atoms, linear and symmetric molecules);
   other situations (or other choices of states) are given by hand. A fragment whose spin is forced so that both spin channels are partly filled produces product states (limit 60).
+* Automatic electron numbers (`'charge': 'auto'`) are reliable for integer (cusp) solutions; fractional optima are limited by the convergence of `v_p` (see the section above).
 * The default spin of v0.1.0 was the lowest one (singlet/doublet); it is now the Hund-rule ground state (a triplet O atom, a quartet N atom, ...). Use `fspin` to get the old behavior.
 * Not implemented: local-Q non-additive terms, post-P-DFT corrections, the direct method, spin-resolved `reference`,
   fragment basis different from the system basis, `frag_symm` with configuration ensembles.
